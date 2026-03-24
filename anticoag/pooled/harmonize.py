@@ -170,10 +170,14 @@ def harmonize_kssg(df):
     h["hunt_hess"] = df["hunt_hess"]
     h["admission_map"] = df["admission_map"]
     h["admission_sbp"] = df["admission_sbp"]
-    h["admission_temp"] = df["admission_temp"]
+    # Temperature: fix outliers (decimal errors, unconverted Fahrenheit)
+    temp = df["admission_temp"].copy()
+    temp = temp.where((temp >= 30) & (temp <= 45))  # cap to physiological range
+    h["admission_temp"] = temp
     h["admission_wbc"] = df["admission_wbc"]
     h["admission_hemoglobin"] = df["admission_hb"]  # rename
-    h["admission_glucose"] = df["admission_glucose"]
+    # Glucose: KSSG is mmol/L → convert to mg/dL (MIMIC units)
+    h["admission_glucose"] = df["admission_glucose"] * 18.016
     h["admission_sodium"] = df["admission_sodium"]
     h["treatment_clipping"] = df["treatment_clipping"]
     h["treatment_coiling"] = df["treatment_coiling"]
@@ -221,7 +225,13 @@ def harmonize_mimic4(df):
     h["hunt_hess"] = df["hunt_hess_derived"]  # rename
     h["admission_map"] = df["admission_map"]
     h["admission_sbp"] = df["admission_sbp"]
-    h["admission_temp"] = df["admission_temp"]
+    # Temperature: fix outliers (unconverted Fahrenheit, decimal errors)
+    temp = df["admission_temp"].copy()
+    # Convert Fahrenheit values (>45°C is implausible, 90-110 range is likely °F)
+    f_mask = temp > 45
+    temp[f_mask] = (temp[f_mask] - 32) * 5 / 9
+    temp = temp.where((temp >= 30) & (temp <= 45))  # cap remaining outliers
+    h["admission_temp"] = temp
     h["admission_wbc"] = df["admission_wbc"]
     h["admission_hemoglobin"] = df["admission_hemoglobin"]
     h["admission_glucose"] = df["admission_glucose"]

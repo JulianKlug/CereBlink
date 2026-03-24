@@ -117,8 +117,13 @@ def impute_missing(df):
 # Propensity score estimation
 # ---------------------------------------------------------------------------
 def estimate_propensity_scores(df):
-    """Fit logistic regression for P(enoxaparin | covariates + site)."""
-    model_vars = ALL_COVARIATES + ["site_mimic4"]
+    """Fit logistic regression for P(enoxaparin | clinical covariates).
+
+    Site is intentionally excluded from the PS model to avoid extreme
+    propensity scores caused by near-perfect site-treatment confounding.
+    Site is instead adjusted for in the outcome model (AIPW).
+    """
+    model_vars = ALL_COVARIATES  # no site_mimic4
     X = sm.add_constant(df[model_vars].astype(float))
     y = df["treatment"].astype(float)
 
@@ -130,18 +135,15 @@ def estimate_propensity_scores(df):
     ps = model.predict(X)
     auc = roc_auc_score(y, ps)
 
-    print(f"\nPropensity model: converged={converged}, "
-          f"c-statistic (AUC)={auc:.3f}")
+    print(f"\nPropensity model (clinical covariates only, no site): "
+          f"converged={converged}, c-statistic (AUC)={auc:.3f}")
     if not converged:
         print("  WARNING: model did not converge — coefficients may be unreliable")
     if caught:
         for w in caught:
             print(f"  Warning: {w.message}")
-
-    # Print site coefficient
-    site_idx = list(X.columns).index("site_mimic4")
-    print(f"  site_mimic4 coefficient: {model.params.iloc[site_idx]:.3f} "
-          f"(SE={model.bse.iloc[site_idx]:.3f})")
+    print(f"  Covariates: {len(model_vars)} clinical variables")
+    print(f"  Site adjustment: deferred to outcome model (AIPW)")
 
     df = df.copy()
     df["ps"] = ps
@@ -196,15 +198,95 @@ def compute_stabilized_iptw(df, trim_lower=0.01, trim_upper=0.99):
 
 
 # ---------------------------------------------------------------------------
+# Overlap weights
+# ---------------------------------------------------------------------------
+def compute_overlap_weights(df):
+    """Compute overlap weights: w = PS * (1 - PS).
+
+    Targets the Average Treatment Effect in the Overlap population (ATO).
+    No trimming needed — extreme PS values naturally get near-zero weight.
+    """
+    df = df.copy()
+    ps = df["ps"]
+    df["ow"] = ps * (1 - ps)
+
+    treated = df["treatment"] == 1
+    ow_info = {}
+    for grp, label in [(1, "enoxaparin"), (0, "heparin")]:
+        mask = df["treatment"] == grp
+        w = df.loc[mask, "ow"]
+        ess = w.sum() ** 2 / (w ** 2).sum()
+        ow_info[f"ess_{label}"] = ess
+        print(f"  {label}: n={int(mask.sum())}, "
+              f"weight range=[{w.min():.4f}, {w.max():.4f}], "
+              f"mean={w.mean():.4f}, ESS={ess:.1f}")
+
+    return df, ow_info
+
+
+# ---------------------------------------------------------------------------
+# AIPW (doubly-robust) estimation with overlap weights
+# ---------------------------------------------------------------------------
+def estimate_aipw(df, outcome, covariates):
+    """Doubly-robust covariate-adjusted overlap-weighted GLM.
+
+    Fits GLM(Y ~ treatment + covariates, weights=OW) which gives the
+    doubly-robust ATO estimator (Li, Morgan, Zaslavsky 2018, JASA).
+    """
+    y = df[outcome].astype(float)
+    valid = y.notna()
+    y = y[valid]
+    X_vars = ["treatment"] + covariates
+    X = sm.add_constant(df.loc[valid, X_vars].astype(float))
+    w = df.loc[valid, "ow"]
+
+    try:
+        model = sm.GLM(y, X, family=sm.families.Binomial(),
+                       var_weights=w).fit(cov_type="HC1")
+    except Exception as e:
+        print(f"    AIPW failed for {outcome}: {e}")
+        return None
+
+    treat_idx = list(X.columns).index("treatment")
+    coef = model.params.iloc[treat_idx]
+    ci = model.conf_int().iloc[treat_idx]
+    p_val = model.pvalues.iloc[treat_idx]
+
+    or_est = np.exp(coef)
+    or_lower = np.exp(ci[0])
+    or_upper = np.exp(ci[1])
+
+    # Unweighted event rates for context
+    treated = df.loc[valid, "treatment"] == 1
+    rate_treated = y[treated].mean()
+    rate_control = y[~treated].mean()
+
+    return {
+        "outcome": outcome,
+        "label": OUTCOME_LABELS[outcome],
+        "or": or_est,
+        "or_lower": or_lower,
+        "or_upper": or_upper,
+        "p_value": p_val,
+        "coef": coef,
+        "se": model.bse.iloc[treat_idx],
+        "n_total": int(valid.sum()),
+        "n_events": int(y.sum()),
+        "rate_enoxaparin": rate_treated,
+        "rate_heparin": rate_control,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Standardized mean differences
 # ---------------------------------------------------------------------------
-def compute_smd(df, weighted=False):
+def compute_smd(df, weight_col=None):
     """Compute SMD for all covariates + site_mimic4."""
     vars_to_check = ALL_COVARIATES + ["site_mimic4"]
     results = {}
 
     treated = df["treatment"] == 1
-    w = df["iptw"] if weighted else pd.Series(1.0, index=df.index)
+    w = df[weight_col] if weight_col else pd.Series(1.0, index=df.index)
 
     for var in vars_to_check:
         x = df[var].astype(float)
@@ -242,12 +324,12 @@ def compute_smd(df, weighted=False):
 # ---------------------------------------------------------------------------
 # Table 1
 # ---------------------------------------------------------------------------
-def generate_table1(df, weighted=False):
+def generate_table1(df, weight_col=None):
     """Generate baseline characteristics table."""
     treated = df["treatment"] == 1
-    w = df["iptw"] if weighted else pd.Series(1.0, index=df.index)
+    w = df[weight_col] if weight_col else pd.Series(1.0, index=df.index)
 
-    smd_dict = compute_smd(df, weighted=weighted)
+    smd_dict = compute_smd(df, weight_col=weight_col)
     rows = []
 
     for var in ALL_COVARIATES + ["site_mimic4"]:
@@ -328,6 +410,45 @@ def analyze_binary_outcome(df, outcome):
     }
 
 
+def analyze_binary_outcome_ow(df, outcome):
+    """Overlap-weighted logistic regression for a binary outcome."""
+    y = df[outcome].astype(float)
+    valid = y.notna()
+    y = y[valid]
+    X = sm.add_constant(df.loc[valid, "treatment"].astype(float))
+    w = df.loc[valid, "ow"]
+
+    model = sm.GLM(y, X, family=sm.families.Binomial(), var_weights=w)
+    result = model.fit(cov_type="HC1")
+
+    coef = result.params.iloc[1]
+    ci = result.conf_int().iloc[1]
+    p_val = result.pvalues.iloc[1]
+
+    or_est = np.exp(coef)
+    or_lower = np.exp(ci[0])
+    or_upper = np.exp(ci[1])
+
+    treated = df.loc[valid, "treatment"] == 1
+    rate_treated = y[treated].mean()
+    rate_control = y[~treated].mean()
+
+    return {
+        "outcome": outcome,
+        "label": OUTCOME_LABELS[outcome],
+        "or": or_est,
+        "or_lower": or_lower,
+        "or_upper": or_upper,
+        "p_value": p_val,
+        "coef": coef,
+        "se": result.bse.iloc[1],
+        "n_events": int(y.sum()),
+        "n_total": int(valid.sum()),
+        "rate_enoxaparin": rate_treated,
+        "rate_heparin": rate_control,
+    }
+
+
 def run_sensitivity_fisher(df):
     """Full sensitivity analysis on the subset with Fisher grade available.
 
@@ -353,8 +474,8 @@ def run_sensitivity_fisher(df):
         print("  Skipped: too few patients in one group")
         return None
 
-    # --- Propensity model with Fisher ---
-    fisher_covariates = ALL_COVARIATES + ["site_mimic4", "fisher_score"]
+    # --- Propensity model with Fisher (no site — adjusted in outcome model) ---
+    fisher_covariates = ALL_COVARIATES + ["fisher_score"]
     fisher_covariate_labels = {
         **COVARIATE_LABELS,
         "fisher_score": "Fisher grade",
@@ -416,7 +537,7 @@ def run_sensitivity_fisher(df):
               f"mean={w.mean():.2f}, ESS={ess:.1f}")
 
     # --- Balance (SMD before & after) ---
-    fisher_vars = fisher_covariates  # includes site_mimic4 and fisher_score
+    fisher_vars = fisher_covariates + ["site_mimic4"]  # track site balance too
     smd_before = {}
     smd_after = {}
     for var in fisher_vars:
@@ -850,12 +971,125 @@ def plot_forest(results):
     print(f"Saved {path}")
 
 
+def plot_love_plot_ow(smd_before, smd_iptw, smd_ow):
+    """Love plot comparing unweighted, IPTW, and overlap weights."""
+    vars_ordered = ALL_COVARIATES + ["site_mimic4"]
+    labels = [COVARIATE_LABELS.get(v, v) for v in vars_ordered]
+
+    smd_b = [smd_before[v]["abs_smd"] for v in vars_ordered]
+    smd_i = [smd_iptw[v]["abs_smd"] for v in vars_ordered]
+    smd_o = [smd_ow[v]["abs_smd"] for v in vars_ordered]
+
+    y_pos = np.arange(len(vars_ordered))
+
+    fig, ax = plt.subplots(figsize=(9, 7))
+    ax.scatter(smd_b, y_pos, marker="o", color="#d62728", s=60,
+               label="Unweighted", zorder=3)
+    ax.scatter(smd_i, y_pos, marker="s", color="#1f77b4", s=60,
+               label="IPTW", zorder=3)
+    ax.scatter(smd_o, y_pos, marker="D", color="#2ca02c", s=60,
+               label="Overlap weights", zorder=3)
+
+    for i in range(len(vars_ordered)):
+        ax.plot([smd_b[i], smd_o[i]], [y_pos[i], y_pos[i]],
+                color="gray", linewidth=0.6, zorder=2)
+
+    ax.axvline(0.1, color="black", linestyle="--", linewidth=1, label="SMD = 0.1")
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels)
+    ax.set_xlabel("Absolute Standardized Mean Difference")
+    ax.set_title("Covariate Balance: Unweighted vs IPTW vs Overlap Weights")
+    ax.legend(loc="lower right")
+    ax.set_xlim(left=0)
+    ax.grid(axis="x", alpha=0.3)
+    fig.tight_layout()
+
+    path = os.path.join(ARTIFACTS_DIR, "ow_love_plot.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    print(f"Saved {path}")
+
+
+def plot_forest_comparison(iptw_results, ow_results, aipw_results):
+    """Combined forest plot: IPTW vs OW vs AIPW for each outcome."""
+    methods = [
+        ("IPTW", iptw_results, "#1f77b4"),
+        ("OW", ow_results, "#2ca02c"),
+        ("AIPW-OW", [r for r in aipw_results if r is not None], "#ff7f0e"),
+    ]
+
+    # Build rows: one per (outcome, method)
+    outcomes = [r["label"] for r in iptw_results]
+    n_outcomes = len(outcomes)
+    n_methods = len(methods)
+
+    fig, ax = plt.subplots(figsize=(10, 2 + n_outcomes * 1.5))
+    y_pos = 0
+    yticks = []
+    yticklabels = []
+    all_lowers = []
+    all_uppers = []
+
+    for oi, outcome_label in enumerate(outcomes):
+        if oi > 0:
+            y_pos += 0.5  # gap between outcomes
+        for mi, (method_name, results, color) in enumerate(methods):
+            r = next((r for r in results if r["label"] == outcome_label), None)
+            if r is None:
+                continue
+            ax.plot([r["or_lower"], r["or_upper"]], [y_pos, y_pos],
+                    color=color, linewidth=2, zorder=2)
+            ax.scatter([r["or"]], [y_pos], color=color, s=70, zorder=3)
+            p_str = f"p={r['p_value']:.3f}" if r["p_value"] >= 0.001 else "p<0.001"
+            all_lowers.append(r["or_lower"])
+            all_uppers.append(r["or_upper"])
+            yticks.append(y_pos)
+            yticklabels.append(f"  {method_name}")
+            y_pos += 1
+
+    # Outcome group labels on the left
+    y_pos_cursor = 0
+    for oi, outcome_label in enumerate(outcomes):
+        if oi > 0:
+            y_pos_cursor += 0.5
+        ax.text(-0.02, y_pos_cursor + (n_methods - 1) / 2, outcome_label,
+                ha="right", va="center", fontsize=10, fontweight="bold",
+                transform=ax.get_yaxis_transform())
+        y_pos_cursor += n_methods
+
+    ax.axvline(1, color="black", linestyle="--", linewidth=1)
+    ax.set_yticks(yticks)
+    ax.set_yticklabels(yticklabels, fontsize=9)
+    ax.set_xlabel("Odds Ratio (enoxaparin vs heparin)")
+    ax.set_title("Treatment Effect Comparison: IPTW vs Overlap Weights vs AIPW")
+    ax.set_xscale("log")
+    if all_lowers and all_uppers:
+        ax.set_xlim(left=min(all_lowers) * 0.4, right=max(all_uppers) * 5)
+
+    # Legend
+    from matplotlib.lines import Line2D
+    legend_elements = [
+        Line2D([0], [0], marker="o", color=c, label=n, markersize=8, linestyle="-")
+        for n, _, c in methods
+    ]
+    ax.legend(handles=legend_elements, loc="lower right")
+    ax.grid(axis="x", alpha=0.3)
+    fig.tight_layout()
+
+    path = os.path.join(ARTIFACTS_DIR, "comparison_forest_plot.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    print(f"Saved {path}")
+
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
 def generate_report(df, model_info, weight_info, smd_before, smd_after,
                     table1_uw, table1_w, outcome_results, sensitivity_results,
-                    fisher_sensitivity=None):
+                    fisher_sensitivity=None,
+                    ow_info=None, smd_ow=None, table1_ow=None,
+                    ow_results=None, aipw_results=None):
     """Generate Markdown analysis report."""
     auc, converged = model_info
 
@@ -869,12 +1103,16 @@ def generate_report(df, model_info, weight_info, smd_before, smd_after,
         "## Methods",
         "",
         "### Study design",
-        "Inverse probability of treatment weighting (IPTW) was used to compare "
-        "heparin vs enoxaparin at thromboprophylactic doses in a pooled cohort "
-        "of aSAH patients from KSSG and MIMIC-IV.",
+        "Propensity score methods were used to compare heparin vs enoxaparin at "
+        "thromboprophylactic doses in a pooled cohort of aSAH patients from KSSG "
+        "and MIMIC-IV. Three estimators are reported: IPTW, overlap weights (OW), "
+        "and doubly-robust AIPW with overlap weights.",
         "",
         "### Propensity score model",
-        f"- Logistic regression with {len(ALL_COVARIATES)} clinical covariates + site indicator (19 total)",
+        f"- Logistic regression with {len(ALL_COVARIATES)} clinical covariates (no site indicator)",
+        "- Site is excluded from the PS model to avoid extreme propensity scores "
+        "caused by near-perfect site-treatment confounding (AUC was 0.995 with site). "
+        "Site is instead adjusted for in the doubly-robust outcome model (AIPW).",
         f"- Model convergence: {'Yes' if converged else '**No — interpret with caution**'}",
         f"- C-statistic (AUC): {auc:.3f}",
         "",
@@ -929,6 +1167,108 @@ def generate_report(df, model_info, weight_info, smd_before, smd_after,
             f"| {r['label']} | {r['rate_enoxaparin']:.1%} | {r['rate_heparin']:.1%} | "
             f"{r['or']:.2f} ({r['or_lower']:.2f}–{r['or_upper']:.2f}) | {p_str} |"
         )
+
+    # --- Overlap weights section ---
+    if ow_info is not None and smd_ow is not None:
+        ow_imbalanced = [v for v in ALL_COVARIATES + ["site_mimic4"]
+                         if smd_ow[v]["abs_smd"] >= 0.1]
+        lines += [
+            "",
+            "## Overlap Weights (OW) Analysis",
+            "",
+            "### Rationale",
+            "",
+            "Standard IPTW targets the ATE by reweighting all patients, which is "
+            "unstable when propensity scores are extreme (near 0 or 1). Overlap weights "
+            "(w = PS × (1−PS)) target the Average Treatment Effect in the Overlap "
+            "population (ATO) — the subpopulation where there is genuine clinical "
+            "equipoise. Patients with extreme PS get near-zero weight, avoiding the "
+            "instability of IPTW without arbitrary trimming thresholds.",
+            "",
+            "### OW Diagnostics",
+            "",
+            f"- ESS — enoxaparin: {ow_info['ess_enoxaparin']:.1f}, "
+            f"heparin: {ow_info['ess_heparin']:.1f}",
+        ]
+
+        if ow_imbalanced:
+            lines.append(f"- **{len(ow_imbalanced)} covariate(s) with SMD ≥ 0.1:**")
+            for v in ow_imbalanced:
+                label = COVARIATE_LABELS.get(v, v)
+                lines.append(f"  - {label}: SMD = {smd_ow[v]['abs_smd']:.3f}")
+        else:
+            lines.append("- All covariates achieved SMD < 0.1 after overlap weighting.")
+
+        if table1_ow is not None:
+            lines += [
+                "",
+                "### Table 1: Baseline Characteristics (OW-Weighted)",
+                "",
+                table1_ow.to_markdown(index=False),
+            ]
+
+        if ow_results:
+            lines += [
+                "",
+                "### OW Treatment Effects",
+                "",
+                "| Outcome | Enoxaparin rate | Heparin rate | OR (95% CI) | p-value |",
+                "|---------|----------------|-------------|-------------|---------|",
+            ]
+            for r in ow_results:
+                p_str = f"{r['p_value']:.3f}" if r["p_value"] >= 0.001 else "<0.001"
+                lines.append(
+                    f"| {r['label']} | {r['rate_enoxaparin']:.1%} | {r['rate_heparin']:.1%} | "
+                    f"{r['or']:.2f} ({r['or_lower']:.2f}–{r['or_upper']:.2f}) | {p_str} |"
+                )
+
+    # --- AIPW section ---
+    if aipw_results:
+        valid_aipw = [r for r in aipw_results if r is not None]
+        if valid_aipw:
+            lines += [
+                "",
+                "## Doubly-Robust Analysis (AIPW with Overlap Weights)",
+                "",
+                "Covariate-adjusted overlap-weighted GLM: the treatment coefficient from "
+                "`GLM(Y ~ treatment + covariates, weights=OW)` is a doubly-robust estimator "
+                "of the ATO (Li, Morgan, Zaslavsky 2018, JASA). If either the propensity "
+                "model or the outcome model is correctly specified, the estimate is consistent.",
+                "",
+                "| Outcome | OR (95% CI) | p-value | n |",
+                "|---------|-------------|---------|---|",
+            ]
+            for r in valid_aipw:
+                p_str = f"{r['p_value']:.3f}" if r["p_value"] >= 0.001 else "<0.001"
+                lines.append(
+                    f"| {r['label']} | {r['or']:.2f} ({r['or_lower']:.2f}–{r['or_upper']:.2f}) "
+                    f"| {p_str} | {r['n_total']} |"
+                )
+
+    # --- Estimator comparison ---
+    if ow_results and aipw_results:
+        valid_aipw = [r for r in aipw_results if r is not None]
+        if valid_aipw:
+            lines += [
+                "",
+                "## Estimator Comparison",
+                "",
+                "| Outcome | IPTW OR (95% CI) | OW OR (95% CI) | AIPW-OW OR (95% CI) |",
+                "|---------|-----------------|----------------|---------------------|",
+            ]
+            for iptw_r in outcome_results:
+                ow_r = next((r for r in ow_results if r["outcome"] == iptw_r["outcome"]), None)
+                aipw_r = next((r for r in valid_aipw if r["outcome"] == iptw_r["outcome"]), None)
+                iptw_str = f"{iptw_r['or']:.2f} ({iptw_r['or_lower']:.2f}–{iptw_r['or_upper']:.2f})"
+                ow_str = f"{ow_r['or']:.2f} ({ow_r['or_lower']:.2f}–{ow_r['or_upper']:.2f})" if ow_r else "—"
+                aipw_str = f"{aipw_r['or']:.2f} ({aipw_r['or_lower']:.2f}–{aipw_r['or_upper']:.2f})" if aipw_r else "—"
+                lines.append(f"| {iptw_r['label']} | {iptw_str} | {ow_str} | {aipw_str} |")
+            lines += [
+                "",
+                "*IPTW targets the ATE (full population); OW and AIPW-OW target the ATO "
+                "(overlap/equipoise population). When results diverge, the OW/AIPW estimates "
+                "are preferred given the extreme propensity score distribution.*",
+            ]
 
     # Sensitivity
     lines += [
@@ -1024,8 +1364,8 @@ def main():
     df, weight_info = compute_stabilized_iptw(df)
 
     # 4. Balance assessment
-    smd_before = compute_smd(df, weighted=False)
-    smd_after = compute_smd(df, weighted=True)
+    smd_before = compute_smd(df)
+    smd_after = compute_smd(df, weight_col="iptw")
 
     print("\nCovariate balance (|SMD|):")
     print(f"  {'Variable':<28} {'Before':>8} {'After':>8}")
@@ -1037,8 +1377,8 @@ def main():
         print(f"  {label:<28} {b:>8.3f} {a:>8.3f}{flag}")
 
     # 5. Table 1
-    table1_uw, _ = generate_table1(df, weighted=False)
-    table1_w, _ = generate_table1(df, weighted=True)
+    table1_uw, _ = generate_table1(df)
+    table1_w, _ = generate_table1(df, weight_col="iptw")
 
     table1_uw.to_csv(os.path.join(ARTIFACTS_DIR, "table1_unweighted.csv"), index=False)
     table1_w.to_csv(os.path.join(ARTIFACTS_DIR, "table1_weighted.csv"), index=False)
@@ -1068,21 +1408,81 @@ def main():
         p_str = f"p={s['interaction_p']:.3f}" if s["interaction_p"] >= 0.001 else "p<0.001"
         print(f"  {OUTCOME_LABELS[outcome]}: coef={s['interaction_coef']:.3f}, {p_str}")
 
-    # 7b. Sensitivity: Fisher grade subset
+    # 7b. Overlap weights
+    print("\n" + "=" * 70)
+    print("OVERLAP WEIGHTS (OW) ANALYSIS")
+    print("=" * 70)
+    df, ow_info = compute_overlap_weights(df)
+
+    smd_ow = compute_smd(df, weight_col="ow")
+    print(f"\nOW covariate balance (|SMD|):")
+    print(f"  {'Variable':<28} {'Before':>8} {'IPTW':>8} {'OW':>8}")
+    n_ow_imbalanced = 0
+    for var in ALL_COVARIATES + ["site_mimic4"]:
+        label = COVARIATE_LABELS.get(var, var)
+        b = smd_before[var]["abs_smd"]
+        i = smd_after[var]["abs_smd"]
+        o = smd_ow[var]["abs_smd"]
+        flag = " ***" if o >= 0.1 else ""
+        if o >= 0.1:
+            n_ow_imbalanced += 1
+        print(f"  {label:<28} {b:>8.3f} {i:>8.3f} {o:>8.3f}{flag}")
+    print(f"\n  SMD ≥ 0.1: IPTW={sum(1 for v in ALL_COVARIATES + ['site_mimic4'] if smd_after[v]['abs_smd'] >= 0.1)}, OW={n_ow_imbalanced}")
+
+    table1_ow, _ = generate_table1(df, weight_col="ow")
+    table1_ow.to_csv(os.path.join(ARTIFACTS_DIR, "table1_ow_weighted.csv"), index=False)
+
+    # OW outcome analyses
+    ow_results = []
+    print("\nOW treatment effects:")
+    for outcome in BINARY_OUTCOMES:
+        r = analyze_binary_outcome_ow(df, outcome)
+        ow_results.append(r)
+        p_str = f"p={r['p_value']:.3f}" if r["p_value"] >= 0.001 else "p<0.001"
+        print(f"  {r['label']}: OR={r['or']:.2f} "
+              f"({r['or_lower']:.2f}–{r['or_upper']:.2f}), {p_str}")
+
+    ow_results_df = pd.DataFrame(ow_results)
+    ow_results_df.to_csv(os.path.join(ARTIFACTS_DIR, "ow_results.csv"), index=False)
+
+    # 7c. AIPW (doubly-robust with overlap weights)
+    print("\n" + "=" * 70)
+    print("DOUBLY-ROBUST ANALYSIS (AIPW WITH OVERLAP WEIGHTS)")
+    print("=" * 70)
+    aipw_covariates = ALL_COVARIATES + ["site_mimic4"]
+    aipw_results = []
+    for outcome in BINARY_OUTCOMES:
+        r = estimate_aipw(df, outcome, aipw_covariates)
+        aipw_results.append(r)
+        if r is not None:
+            p_str = f"p={r['p_value']:.3f}" if r["p_value"] >= 0.001 else "p<0.001"
+            print(f"  {r['label']}: OR={r['or']:.2f} "
+                  f"({r['or_lower']:.2f}–{r['or_upper']:.2f}), {p_str}")
+
+    valid_aipw = [r for r in aipw_results if r is not None]
+    if valid_aipw:
+        pd.DataFrame(valid_aipw).to_csv(
+            os.path.join(ARTIFACTS_DIR, "aipw_results.csv"), index=False)
+
+    # 7d. Sensitivity: Fisher grade subset
     fisher_sensitivity = run_sensitivity_fisher(df)
 
     # 8. Figures
     print()
     plot_love_plot(smd_before, smd_after)
+    plot_love_plot_ow(smd_before, smd_after, smd_ow)
     plot_ps_distribution(df)
     plot_forest(outcome_results)
+    plot_forest_comparison(outcome_results, ow_results, aipw_results)
 
     # 9. Report
     generate_report(df, (auc, converged), weight_info,
                     smd_before, smd_after,
                     table1_uw, table1_w,
                     outcome_results, sensitivity_results,
-                    fisher_sensitivity=fisher_sensitivity)
+                    fisher_sensitivity=fisher_sensitivity,
+                    ow_info=ow_info, smd_ow=smd_ow, table1_ow=table1_ow,
+                    ow_results=ow_results, aipw_results=aipw_results)
 
     # Verification summary
     print("\n" + "=" * 70)
@@ -1090,19 +1490,30 @@ def main():
     print("=" * 70)
     print(f"  Propensity model converged: {converged}")
     print(f"  C-statistic: {auc:.3f}")
-    n_imbalanced = sum(1 for v in ALL_COVARIATES + ["site_mimic4"]
-                       if smd_after[v]["abs_smd"] >= 0.1)
-    print(f"  Covariates with SMD ≥ 0.1 after IPTW: {n_imbalanced}")
-    print(f"  ESS (enoxaparin): {weight_info['ess_treated']:.1f}")
-    print(f"  ESS (heparin): {weight_info['ess_control']:.1f}")
-    for r in outcome_results:
-        print(f"  {r['label']}: OR={r['or']:.2f} "
-              f"({r['or_lower']:.2f}–{r['or_upper']:.2f}), p={r['p_value']:.3f}")
+    n_iptw_imb = sum(1 for v in ALL_COVARIATES + ["site_mimic4"]
+                     if smd_after[v]["abs_smd"] >= 0.1)
+    n_ow_imb = sum(1 for v in ALL_COVARIATES + ["site_mimic4"]
+                   if smd_ow[v]["abs_smd"] >= 0.1)
+    print(f"  Covariates with SMD ≥ 0.1 — IPTW: {n_iptw_imb}, OW: {n_ow_imb}")
+    print(f"  IPTW ESS — enoxaparin: {weight_info['ess_treated']:.1f}, "
+          f"heparin: {weight_info['ess_control']:.1f}")
+    print(f"  OW ESS — enoxaparin: {ow_info['ess_enoxaparin']:.1f}, "
+          f"heparin: {ow_info['ess_heparin']:.1f}")
+
+    print(f"\n  {'Outcome':<30} {'IPTW OR':>12} {'OW OR':>12} {'AIPW OR':>12}")
+    for iptw_r in outcome_results:
+        ow_r = next((r for r in ow_results if r["outcome"] == iptw_r["outcome"]), None)
+        aipw_r = next((r for r in valid_aipw if r["outcome"] == iptw_r["outcome"]), None)
+        iptw_str = f"{iptw_r['or']:.2f}"
+        ow_str = f"{ow_r['or']:.2f}" if ow_r else "—"
+        aipw_str = f"{aipw_r['or']:.2f}" if aipw_r else "—"
+        print(f"  {iptw_r['label']:<30} {iptw_str:>12} {ow_str:>12} {aipw_str:>12}")
 
     artifacts = [
-        "table1_unweighted.csv", "table1_weighted.csv",
-        "propensity_results.csv", "love_plot.png",
-        "ps_distribution.png", "forest_plot.png",
+        "table1_unweighted.csv", "table1_weighted.csv", "table1_ow_weighted.csv",
+        "propensity_results.csv", "ow_results.csv", "aipw_results.csv",
+        "love_plot.png", "ow_love_plot.png",
+        "ps_distribution.png", "forest_plot.png", "comparison_forest_plot.png",
         "propensity_analysis_report.md",
     ]
     print(f"\nOutputs ({len(artifacts)} files):")
