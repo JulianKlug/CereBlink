@@ -7,6 +7,7 @@ and missingness_table.csv.
 """
 
 import os
+import re
 import warnings
 from pathlib import Path
 
@@ -20,6 +21,7 @@ warnings.filterwarnings("ignore", category=UserWarning)
 # ---------------------------------------------------------------------------
 HOSP_DIR = "/mnt/hdd1/datasets/mimiciv_3.1/hosp"
 ICU_DIR = "/mnt/hdd1/datasets/mimiciv_3.1/icu"
+NOTE_DIR = "/mnt/hdd1/datasets/mimiciv_3.1/note"
 SCRIPT_DIR = Path(__file__).resolve().parent
 ARTIFACTS_DIR = SCRIPT_DIR / "artifacts"
 COHORT_PATH = ARTIFACTS_DIR / "cohort.csv"
@@ -676,6 +678,82 @@ def extract_outcomes(cohort, diagnoses_path):
 
 
 # ---------------------------------------------------------------------------
+# Fisher grade extraction from clinical notes
+# ---------------------------------------------------------------------------
+# Regex patterns for Fisher grade (applied in order, first match wins)
+_FISHER_PAT_INLINE = re.compile(r'[Ff]isher\s*[:=]\s*(\d)')
+_FISHER_PAT_CHECKBOX = re.compile(r'Fisher\s+Grade.*?\[x\]\s*(\d)', re.DOTALL)
+
+
+def extract_fisher_from_notes(cohort_subject_ids, cohort_hadm_map):
+    """Extract Fisher grade from discharge and radiology notes.
+
+    Parameters
+    ----------
+    cohort_subject_ids : set
+        Subject IDs in the cohort.
+    cohort_hadm_map : dict
+        subject_id → hadm_id mapping for the cohort.
+
+    Returns
+    -------
+    pd.Series
+        Fisher grade (1–4) indexed by hadm_id.
+    """
+    found = {}  # hadm_id → fisher_grade
+
+    for note_file in ["discharge.csv.gz", "radiology.csv.gz"]:
+        note_path = os.path.join(NOTE_DIR, note_file)
+        if not os.path.exists(note_path):
+            print(f"  WARNING: {note_path} not found, skipping")
+            continue
+
+        print(f"  Scanning {note_file}...")
+        n_checked = 0
+        for chunk in pd.read_csv(note_path, chunksize=10000):
+            # Filter to cohort subjects
+            chunk = chunk[chunk["subject_id"].isin(cohort_subject_ids)]
+            if chunk.empty:
+                continue
+            n_checked += len(chunk)
+
+            for _, row in chunk.iterrows():
+                text = str(row.get("text", ""))
+                if not text:
+                    continue
+
+                subject_id = row["subject_id"]
+                hadm_id = row.get("hadm_id", cohort_hadm_map.get(subject_id))
+                if pd.isna(hadm_id):
+                    continue
+                hadm_id = int(hadm_id)
+
+                # Skip if we already have this patient (first note wins)
+                if hadm_id in found:
+                    continue
+
+                # Try patterns in order
+                grade = None
+                m = _FISHER_PAT_INLINE.search(text)
+                if m:
+                    grade = int(m.group(1))
+                else:
+                    m = _FISHER_PAT_CHECKBOX.search(text)
+                    if m:
+                        grade = int(m.group(1))
+
+                # Validate: must be 1–4
+                if grade is not None and 1 <= grade <= 4:
+                    found[hadm_id] = grade
+
+        print(f"    Notes checked: {n_checked}, Fisher found: {len(found)}")
+
+    result = pd.Series(found, name="fisher_grade", dtype="Int64")
+    result.index.name = "hadm_id"
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Build patient table
 # ---------------------------------------------------------------------------
 def build_patient_table(cohort, vitals, labs, gcs, comorbidities,
@@ -759,7 +837,7 @@ VARIABLE_META = [
     ("gcs_admission", "GCS on admission", "Clinical Grades", True),
     ("hunt_hess_derived", "Hunt-Hess (derived from GCS)", "Clinical Grades", True),
     ("wfns_derived", "WFNS (derived from GCS)", "Clinical Grades", True),
-    ("fisher_grade", "Fisher grade", "Clinical Grades", False),
+    ("fisher_grade", "Fisher grade (from notes NLP)", "Clinical Grades", True),
     ("ivh", "IVH", "Clinical Grades", False),
     ("ich", "ICH", "Clinical Grades", False),
     # Admission Physiology
@@ -1071,6 +1149,16 @@ def main():
     print(f"  DCI (ICD): {outcomes['dci_icd'].sum()}")
     print(f"  Rebleeding (ICD): {outcomes['rebleeding_icd'].sum()}")
 
+    # --- Extract Fisher grade from notes ---
+    print("\nExtracting Fisher grade from notes...")
+    cohort_subject_ids = set(cohort["subject_id"])
+    cohort_hadm_map = dict(zip(cohort["subject_id"], cohort["hadm_id"]))
+    fisher_series = extract_fisher_from_notes(cohort_subject_ids, cohort_hadm_map)
+    n_fisher = fisher_series.notna().sum()
+    print(f"  Fisher grade extracted: {n_fisher}/{len(cohort)} patients")
+    if n_fisher > 0:
+        print(f"  Distribution: {fisher_series.value_counts().sort_index().to_dict()}")
+
     # --- Build patient table ---
     print("\nBuilding patient table...")
     pt = build_patient_table(
@@ -1078,6 +1166,12 @@ def main():
         treatment, procedures, outcomes
     )
     print(f"  Patient table: {len(pt)} rows x {len(pt.columns)} columns")
+
+    # Merge Fisher grade (overwrite the NaN placeholder)
+    if n_fisher > 0:
+        fisher_map = fisher_series.to_dict()
+        pt["fisher_grade"] = pt["hadm_id"].map(fisher_map).astype("Int64")
+        print(f"  Fisher grade merged: {pt['fisher_grade'].notna().sum()} patients")
 
     # Verification
     assert len(pt) == len(cohort), (

@@ -12,7 +12,7 @@ Prior antiplatelet use,prior_antiplatelet,Comorbidities,True,1280,1280,0,0.0
 GCS on admission,gcs_admission,Clinical Grades,True,1280,1274,6,0.5
 Hunt-Hess (derived from GCS),hunt_hess_derived,Clinical Grades,True,1280,1274,6,0.5
 WFNS (derived from GCS),wfns_derived,Clinical Grades,True,1280,1274,6,0.5
-Fisher grade,fisher_grade,Clinical Grades,False,1280,0,1280,100.0
+Fisher grade (from notes NLP),fisher_grade,Clinical Grades,True,1280,181,1099,85.9
 IVH,ivh,Clinical Grades,False,1280,0,1280,100.0
 ICH,ich,Clinical Grades,False,1280,0,1280,100.0
 Admission MAP,admission_map,Physiology,True,1280,1273,7,0.5

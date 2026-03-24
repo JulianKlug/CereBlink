@@ -53,12 +53,17 @@
 | `icu_los_days` | 869 | 17.2% | MIMIC only |
 | `hospital_los_days` | 870 | 17.1% | MIMIC only |
 
+### Both-site sparse variables (sensitivity analyses)
+
+| Variable | N available | KSSG avail | MIMIC avail | % missing |
+|----------|------------|------------|-------------|-----------|
+| `fisher_score` | 308 | 165 | 143 | 70.6% |
+
 ### Site-specific variables
 
 | Variable | Source | N available |
 |----------|--------|------------|
 | `admission_sbp` | KSSG | 178 |
-| `fisher_score` | KSSG | 166 |
 | `wfns` | KSSG | 168 |
 | `ivh` | KSSG | 172 |
 | `ich` | KSSG | 166 |

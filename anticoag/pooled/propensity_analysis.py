@@ -328,6 +328,379 @@ def analyze_binary_outcome(df, outcome):
     }
 
 
+def run_sensitivity_fisher(df):
+    """Full sensitivity analysis on the subset with Fisher grade available.
+
+    Re-estimates IPTW with fisher_score as an additional covariate.
+    Produces balance assessment, Table 1, outcomes, and a dedicated report.
+    Returns result dict or None if infeasible.
+    """
+    df_fisher = df[df["fisher_score"].notna()].copy()
+    n = len(df_fisher)
+    n_treat = int(df_fisher["treatment"].sum())
+    n_ctrl = n - n_treat
+
+    print(f"\n{'=' * 70}")
+    print("FISHER SENSITIVITY ANALYSIS")
+    print(f"{'=' * 70}")
+    print(f"  Patients with Fisher grade: {n}")
+    print(f"  Enoxaparin: {n_treat}, Heparin: {n_ctrl}")
+    print(f"  By site: {df_fisher['site'].value_counts().to_dict()}")
+    print(f"  Fisher distribution: "
+          f"{df_fisher['fisher_score'].value_counts().sort_index().to_dict()}")
+
+    if n_treat < 5 or n_ctrl < 5:
+        print("  Skipped: too few patients in one group")
+        return None
+
+    # --- Propensity model with Fisher ---
+    fisher_covariates = ALL_COVARIATES + ["site_mimic4", "fisher_score"]
+    fisher_covariate_labels = {
+        **COVARIATE_LABELS,
+        "fisher_score": "Fisher grade",
+    }
+    X = sm.add_constant(df_fisher[fisher_covariates].astype(float))
+    y = df_fisher["treatment"].astype(float)
+
+    # Try unregularized first; fall back to L1 if singular
+    try:
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            model = sm.Logit(y, X).fit(disp=0, maxiter=300)
+        converged = model.mle_retvals["converged"]
+        ps = model.predict(X)
+        auc = roc_auc_score(y, ps)
+        regularized = False
+        print(f"\n  Propensity model: converged={converged}, AUC={auc:.3f}")
+    except np.linalg.LinAlgError:
+        print("  Standard logit singular — using L1 regularization")
+        try:
+            model = sm.Logit(y, X).fit_regularized(
+                method="l1", alpha=0.1, disp=0, maxiter=300
+            )
+            ps = model.predict(X)
+            auc = roc_auc_score(y, ps)
+            converged = True
+            regularized = True
+            print(f"  Propensity model (L1): AUC={auc:.3f}")
+        except Exception as e:
+            print(f"  Model fitting failed: {e}")
+            return None
+
+    df_fisher["ps"] = ps
+
+    # --- PS trimming & IPTW ---
+    trim_lower, trim_upper = 0.01, 0.99
+    n_trimmed_low = int((ps < trim_lower).sum())
+    n_trimmed_high = int((ps > trim_upper).sum())
+    df_fisher["ps_trimmed"] = ps.clip(trim_lower, trim_upper)
+    print(f"\n  PS trimming [{trim_lower}, {trim_upper}]: "
+          f"{n_trimmed_low} low, {n_trimmed_high} high")
+
+    p_treat = df_fisher["treatment"].mean()
+    treated = df_fisher["treatment"] == 1
+    df_fisher["iptw"] = np.where(
+        treated,
+        p_treat / df_fisher["ps_trimmed"],
+        (1 - p_treat) / (1 - df_fisher["ps_trimmed"]),
+    )
+
+    ess_info = {}
+    for grp, label in [(1, "enoxaparin"), (0, "heparin")]:
+        mask = df_fisher["treatment"] == grp
+        w = df_fisher.loc[mask, "iptw"]
+        ess = w.sum() ** 2 / (w ** 2).sum()
+        ess_info[label] = ess
+        print(f"  {label}: n={int(mask.sum())}, "
+              f"weight range=[{w.min():.2f}, {w.max():.2f}], "
+              f"mean={w.mean():.2f}, ESS={ess:.1f}")
+
+    # --- Balance (SMD before & after) ---
+    fisher_vars = fisher_covariates  # includes site_mimic4 and fisher_score
+    smd_before = {}
+    smd_after = {}
+    for var in fisher_vars:
+        x = df_fisher[var].astype(float)
+        for weighted, smd_dict in [(False, smd_before), (True, smd_after)]:
+            w = df_fisher["iptw"] if weighted else pd.Series(1.0, index=df_fisher.index)
+            x1, x0 = x[treated], x[~treated]
+            w1, w0 = w[treated], w[~treated]
+            mean1 = np.average(x1, weights=w1)
+            mean0 = np.average(x0, weights=w0)
+
+            is_binary = var in BINARY_COVARIATES or var == "site_mimic4"
+            if is_binary:
+                denom = np.sqrt((mean1 * (1 - mean1) + mean0 * (1 - mean0)) / 2)
+            else:
+                var1 = np.average((x1 - mean1) ** 2, weights=w1)
+                var0 = np.average((x0 - mean0) ** 2, weights=w0)
+                denom = np.sqrt((var1 + var0) / 2)
+
+            smd_dict[var] = abs((mean1 - mean0) / denom) if denom > 0 else 0.0
+
+    print(f"\n  Covariate balance (|SMD|):")
+    print(f"  {'Variable':<28} {'Before':>8} {'After':>8}")
+    n_imbalanced_before = 0
+    n_imbalanced_after = 0
+    for var in fisher_vars:
+        label = fisher_covariate_labels.get(var, var)
+        b, a = smd_before[var], smd_after[var]
+        flag = " ***" if a >= 0.1 else ""
+        if b >= 0.1:
+            n_imbalanced_before += 1
+        if a >= 0.1:
+            n_imbalanced_after += 1
+        print(f"  {label:<28} {b:>8.3f} {a:>8.3f}{flag}")
+    print(f"\n  SMD ≥ 0.1: {n_imbalanced_before} before → {n_imbalanced_after} after IPTW")
+
+    # --- Table 1 (Fisher subset) ---
+    table1_rows = []
+    for var in fisher_vars:
+        x = df_fisher[var].astype(float)
+        label = fisher_covariate_labels.get(var, var)
+        for weighted_label, use_w in [("unweighted", False), ("weighted", True)]:
+            w = df_fisher["iptw"] if use_w else pd.Series(1.0, index=df_fisher.index)
+            mean1 = np.average(x[treated], weights=w[treated])
+            mean0 = np.average(x[~treated], weights=w[~treated])
+
+            is_binary = var in BINARY_COVARIATES or var == "site_mimic4"
+            if is_binary:
+                enox_str = f"{mean1 * 100:.1f}%"
+                hep_str = f"{mean0 * 100:.1f}%"
+            else:
+                sd1 = np.sqrt(np.average((x[treated] - mean1) ** 2, weights=w[treated]))
+                sd0 = np.sqrt(np.average((x[~treated] - mean0) ** 2, weights=w[~treated]))
+                enox_str = f"{mean1:.1f} ({sd1:.1f})"
+                hep_str = f"{mean0:.1f} ({sd0:.1f})"
+
+            smd_val = smd_before[var] if not use_w else smd_after[var]
+            table1_rows.append({
+                "Variable": label,
+                "Weighting": weighted_label,
+                "Enoxaparin": enox_str,
+                "Heparin": hep_str,
+                "SMD": f"{smd_val:.3f}",
+            })
+
+    table1_df = pd.DataFrame(table1_rows)
+    table1_uw = table1_df[table1_df["Weighting"] == "unweighted"].drop(columns="Weighting")
+    table1_w = table1_df[table1_df["Weighting"] == "weighted"].drop(columns="Weighting")
+
+    table1_uw.to_csv(os.path.join(ARTIFACTS_DIR, "fisher_table1_unweighted.csv"), index=False)
+    table1_w.to_csv(os.path.join(ARTIFACTS_DIR, "fisher_table1_weighted.csv"), index=False)
+    print(f"\n  Saved fisher_table1_unweighted.csv and fisher_table1_weighted.csv")
+
+    # --- Outcomes ---
+    fisher_outcomes = []
+    print(f"\n  Outcome results (Fisher subset, IPTW-weighted):")
+    for outcome in BINARY_OUTCOMES:
+        ov = df_fisher[outcome].astype(float)
+        valid = ov.notna()
+        if valid.sum() < 10:
+            continue
+        ov = ov[valid]
+        Xo = sm.add_constant(df_fisher.loc[valid, "treatment"].astype(float))
+        wo = df_fisher.loc[valid, "iptw"]
+
+        result = sm.GLM(ov, Xo, family=sm.families.Binomial(),
+                        var_weights=wo).fit(cov_type="HC1")
+
+        coef = result.params.iloc[1]
+        ci = result.conf_int().iloc[1]
+        or_est = np.exp(coef)
+        or_lower = np.exp(ci[0])
+        or_upper = np.exp(ci[1])
+        p_val = result.pvalues.iloc[1]
+
+        # Unweighted event rates
+        rate_enox = ov[df_fisher.loc[valid, "treatment"] == 1].mean()
+        rate_hep = ov[df_fisher.loc[valid, "treatment"] == 0].mean()
+
+        fisher_outcomes.append({
+            "outcome": outcome,
+            "label": OUTCOME_LABELS[outcome],
+            "or": or_est,
+            "or_lower": or_lower,
+            "or_upper": or_upper,
+            "p_value": p_val,
+            "n": int(valid.sum()),
+            "rate_enoxaparin": rate_enox,
+            "rate_heparin": rate_hep,
+        })
+        p_str = f"p={p_val:.3f}" if p_val >= 0.001 else "p<0.001"
+        print(f"    {OUTCOME_LABELS[outcome]}:")
+        print(f"      Events: {int(ov.sum())}/{int(valid.sum())}")
+        print(f"      Enoxaparin: {rate_enox:.1%}, Heparin: {rate_hep:.1%}")
+        print(f"      OR={or_est:.2f} ({or_lower:.2f}–{or_upper:.2f}), {p_str}")
+
+    results_df = pd.DataFrame(fisher_outcomes)
+    results_df.to_csv(os.path.join(ARTIFACTS_DIR, "fisher_sensitivity_results.csv"), index=False)
+    print(f"\n  Saved fisher_sensitivity_results.csv")
+
+    # --- Love plot (Fisher subset) ---
+    vars_ordered = fisher_vars
+    labels = [fisher_covariate_labels.get(v, v) for v in vars_ordered]
+    smd_b = [smd_before[v] for v in vars_ordered]
+    smd_a = [smd_after[v] for v in vars_ordered]
+    y_pos = np.arange(len(vars_ordered))
+
+    fig, ax = plt.subplots(figsize=(8, 8))
+    ax.scatter(smd_b, y_pos, marker="o", color="#d62728", s=60,
+               label="Unweighted", zorder=3)
+    ax.scatter(smd_a, y_pos, marker="s", color="#1f77b4", s=60,
+               label="IPTW-weighted", zorder=3)
+    for i in range(len(vars_ordered)):
+        ax.plot([smd_b[i], smd_a[i]], [y_pos[i], y_pos[i]],
+                color="gray", linewidth=0.8, zorder=2)
+    ax.axvline(0.1, color="black", linestyle="--", linewidth=1, label="SMD = 0.1")
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels)
+    ax.set_xlabel("Absolute Standardized Mean Difference")
+    ax.set_title(f"Fisher Subset (n={n}): Covariate Balance Before/After IPTW")
+    ax.legend(loc="lower right")
+    ax.set_xlim(left=0)
+    ax.grid(axis="x", alpha=0.3)
+    fig.tight_layout()
+    path = os.path.join(ARTIFACTS_DIR, "fisher_love_plot.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+    # --- PS distribution (Fisher subset) ---
+    fig, ax = plt.subplots(figsize=(8, 5))
+    bins = np.linspace(0, 1, 51)
+    ax.hist(df_fisher.loc[~treated, "ps"], bins=bins, alpha=0.6,
+            color="#1f77b4", label="Heparin", density=True)
+    ax.hist(df_fisher.loc[treated, "ps"], bins=bins, alpha=0.6,
+            color="#d62728", label="Enoxaparin", density=True)
+    ax.axvline(trim_lower, color="black", linestyle=":", linewidth=1)
+    ax.axvline(trim_upper, color="black", linestyle=":", linewidth=1)
+    ax.set_xlabel("Propensity Score")
+    ax.set_ylabel("Density")
+    ax.set_title(f"Fisher Subset (n={n}): Propensity Score Distribution")
+    ax.legend()
+    fig.tight_layout()
+    path = os.path.join(ARTIFACTS_DIR, "fisher_ps_distribution.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+    # --- Forest plot (Fisher subset) ---
+    if fisher_outcomes:
+        fig, ax = plt.subplots(figsize=(8, 3.5))
+        fo_labels = [r["label"] for r in fisher_outcomes]
+        ors = [r["or"] for r in fisher_outcomes]
+        lowers = [r["or_lower"] for r in fisher_outcomes]
+        uppers = [r["or_upper"] for r in fisher_outcomes]
+        pvals = [r["p_value"] for r in fisher_outcomes]
+        yp = np.arange(len(fisher_outcomes))
+        for i in range(len(fisher_outcomes)):
+            ax.plot([lowers[i], uppers[i]], [yp[i], yp[i]],
+                    color="#1f77b4", linewidth=2, zorder=2)
+            ax.scatter([ors[i]], [yp[i]], color="#1f77b4", s=80, zorder=3)
+            p_str = f"p={pvals[i]:.3f}" if pvals[i] >= 0.001 else "p<0.001"
+            ax.text(max(uppers) * 1.15, yp[i],
+                    f"OR {ors[i]:.2f} ({lowers[i]:.2f}–{uppers[i]:.2f})  {p_str}",
+                    va="center", fontsize=9)
+        ax.axvline(1, color="black", linestyle="--", linewidth=1)
+        ax.set_yticks(yp)
+        ax.set_yticklabels(fo_labels)
+        ax.set_xlabel("Odds Ratio (enoxaparin vs heparin)")
+        ax.set_title(f"Fisher Subset (n={n}): IPTW-Adjusted Treatment Effects")
+        ax.set_xscale("log")
+        ax.set_xlim(left=min(lowers) * 0.5, right=max(uppers) * 4)
+        ax.grid(axis="x", alpha=0.3)
+        fig.tight_layout()
+        path = os.path.join(ARTIFACTS_DIR, "fisher_forest_plot.png")
+        fig.savefig(path, dpi=150, bbox_inches="tight", facecolor="white")
+        plt.close(fig)
+        print(f"  Saved {path}")
+
+    # --- Markdown report ---
+    reg_note = " (L1-regularized, α=0.1)" if regularized else ""
+    report_lines = [
+        "# Sensitivity Analysis: Fisher Grade Subset",
+        "",
+        "## Rationale",
+        "",
+        "Fisher grade is an important aSAH severity confounder not available as structured data in MIMIC-IV. "
+        "This analysis restricts to patients with Fisher grade extracted from clinical notes (NLP) or "
+        "recorded in KSSG, and adds it as a covariate in the propensity model.",
+        "",
+        "## Cohort",
+        "",
+        f"- **Total**: {n} patients with Fisher grade available",
+        f"- **Enoxaparin**: {n_treat}",
+        f"- **Heparin**: {n_ctrl}",
+        f"- **By site**: KSSG {int((df_fisher['site']=='kssg').sum())}, "
+        f"MIMIC-IV {int((df_fisher['site']=='mimic4').sum())}",
+        f"- **Fisher distribution**: {df_fisher['fisher_score'].value_counts().sort_index().to_dict()}",
+        "",
+        "## Propensity Model",
+        "",
+        f"- Covariates: {len(ALL_COVARIATES)} clinical + site indicator + Fisher grade "
+        f"({len(fisher_covariates)} total){reg_note}",
+        f"- C-statistic (AUC): {auc:.3f}",
+        f"- PS trimming: [{trim_lower}, {trim_upper}] — {n_trimmed_low} low, {n_trimmed_high} high",
+        f"- ESS — enoxaparin: {ess_info['enoxaparin']:.1f}, heparin: {ess_info['heparin']:.1f}",
+        f"- SMD ≥ 0.1: {n_imbalanced_before} before → {n_imbalanced_after} after IPTW",
+        "",
+        "## Baseline Characteristics (Unweighted)",
+        "",
+        table1_uw.to_markdown(index=False),
+        "",
+        "## Baseline Characteristics (IPTW-Weighted)",
+        "",
+        table1_w.to_markdown(index=False),
+        "",
+        "## Treatment Effects",
+        "",
+        "| Outcome | Enoxaparin rate | Heparin rate | OR (95% CI) | p-value | n |",
+        "|---------|----------------|-------------|-------------|---------|---|",
+    ]
+    for r in fisher_outcomes:
+        p_str = f"{r['p_value']:.3f}" if r["p_value"] >= 0.001 else "<0.001"
+        report_lines.append(
+            f"| {r['label']} | {r['rate_enoxaparin']:.1%} | {r['rate_heparin']:.1%} | "
+            f"{r['or']:.2f} ({r['or_lower']:.2f}–{r['or_upper']:.2f}) | {p_str} | {r['n']} |"
+        )
+    report_lines += [
+        "",
+        "## Interpretation",
+        "",
+        "This subset is better balanced between treatment groups than the full cohort "
+        f"(enoxaparin/heparin ratio: {n_treat}/{n_ctrl} = {n_treat/n_ctrl:.2f} vs "
+        f"{int(df['treatment'].sum())}/{int((df['treatment']==0).sum())} = "
+        f"{df['treatment'].sum()/(df['treatment']==0).sum():.2f} in full cohort), "
+        "reducing the site-treatment confounding that limits the main analysis. "
+        "However, this is a non-random subset (patients with Fisher grade documented in notes), "
+        "which may introduce selection bias.",
+        "",
+    ]
+    report_path = os.path.join(ARTIFACTS_DIR, "fisher_sensitivity_report.md")
+    with open(report_path, "w") as f:
+        f.write("\n".join(report_lines) + "\n")
+    print(f"  Saved {report_path}")
+
+    print(f"\n  Fisher sensitivity outputs: 7 files saved to {ARTIFACTS_DIR}")
+
+    return {
+        "n": n,
+        "n_treated": n_treat,
+        "n_control": n_ctrl,
+        "auc": auc,
+        "converged": converged,
+        "regularized": regularized,
+        "ess_enoxaparin": ess_info["enoxaparin"],
+        "ess_heparin": ess_info["heparin"],
+        "n_imbalanced_before": n_imbalanced_before,
+        "n_imbalanced_after": n_imbalanced_after,
+        "smd_before": smd_before,
+        "smd_after": smd_after,
+        "outcomes": fisher_outcomes,
+    }
+
+
 def run_sensitivity_interaction(df, outcome):
     """Test treatment × site interaction in IPTW model."""
     y = df[outcome].astype(float)
@@ -481,7 +854,8 @@ def plot_forest(results):
 # Report
 # ---------------------------------------------------------------------------
 def generate_report(df, model_info, weight_info, smd_before, smd_after,
-                    table1_uw, table1_w, outcome_results, sensitivity_results):
+                    table1_uw, table1_w, outcome_results, sensitivity_results,
+                    fisher_sensitivity=None):
     """Generate Markdown analysis report."""
     auc, converged = model_info
 
@@ -570,6 +944,35 @@ def generate_report(df, model_info, weight_info, smd_before, smd_after,
             f"| {OUTCOME_LABELS[s['outcome']]} | {s['interaction_coef']:.3f} | "
             f"{s['interaction_se']:.3f} | {p_str} |"
         )
+
+    # Fisher sensitivity
+    if fisher_sensitivity is not None:
+        reg_note = " (L1-regularized)" if fisher_sensitivity.get("regularized") else ""
+        lines += [
+            "",
+            "### Sensitivity: Fisher Grade Subset",
+            "",
+            f"Propensity model re-estimated on {fisher_sensitivity['n']} patients with "
+            f"Fisher grade available ({fisher_sensitivity['n_treated']} enoxaparin, "
+            f"{fisher_sensitivity['n_control']} heparin), adding Fisher grade as an "
+            f"additional covariate{reg_note}. See `fisher_sensitivity_report.md` for full details.",
+            "",
+            f"- C-statistic (AUC): {fisher_sensitivity['auc']:.3f}",
+            f"- ESS — enoxaparin: {fisher_sensitivity['ess_enoxaparin']:.1f}, "
+            f"heparin: {fisher_sensitivity['ess_heparin']:.1f}",
+            f"- SMD ≥ 0.1: {fisher_sensitivity['n_imbalanced_before']} before → "
+            f"{fisher_sensitivity['n_imbalanced_after']} after IPTW",
+            "",
+            "| Outcome | Enoxaparin rate | Heparin rate | OR (95% CI) | p-value | n |",
+            "|---------|----------------|-------------|-------------|---------|---|",
+        ]
+        for r in fisher_sensitivity["outcomes"]:
+            p_str = f"{r['p_value']:.3f}" if r["p_value"] >= 0.001 else "<0.001"
+            lines.append(
+                f"| {r['label']} | {r['rate_enoxaparin']:.1%} | {r['rate_heparin']:.1%} | "
+                f"{r['or']:.2f} ({r['or_lower']:.2f}–{r['or_upper']:.2f}) "
+                f"| {p_str} | {r['n']} |"
+            )
 
     lines += [
         "",
@@ -665,6 +1068,9 @@ def main():
         p_str = f"p={s['interaction_p']:.3f}" if s["interaction_p"] >= 0.001 else "p<0.001"
         print(f"  {OUTCOME_LABELS[outcome]}: coef={s['interaction_coef']:.3f}, {p_str}")
 
+    # 7b. Sensitivity: Fisher grade subset
+    fisher_sensitivity = run_sensitivity_fisher(df)
+
     # 8. Figures
     print()
     plot_love_plot(smd_before, smd_after)
@@ -675,7 +1081,8 @@ def main():
     generate_report(df, (auc, converged), weight_info,
                     smd_before, smd_after,
                     table1_uw, table1_w,
-                    outcome_results, sensitivity_results)
+                    outcome_results, sensitivity_results,
+                    fisher_sensitivity=fisher_sensitivity)
 
     # Verification summary
     print("\n" + "=" * 70)

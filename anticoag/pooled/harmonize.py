@@ -127,10 +127,15 @@ OUTCOME_VARS = [
     "icu_los_days", "hospital_los_days",
 ]
 
+# Variables available from both sites (but too sparse for main propensity model)
+BOTH_SITES_SPARSE_VARS = [
+    "fisher_score",  # KSSG: ~92%, MIMIC: ~17% — sensitivity analyses only
+]
+
 # KSSG-only variables (NaN for MIMIC)
 KSSG_ONLY_VARS = [
     "admission_sbp",
-    "fisher_score", "wfns", "ivh", "ich", "intubated_admission",
+    "wfns", "ivh", "ich", "intubated_admission",
     "aneurysm_anterior", "aneurysm_size", "multiple_aneurysms",
     "time_ictus_to_treatment_days", "premorbid_mrs",
     "mrs_discharge", "mrs_1y", "admission_crp", "admission_hematocrit",
@@ -181,6 +186,11 @@ def harmonize_kssg(df):
     h["icu_los_days"] = np.nan
     h["hospital_los_days"] = np.nan
 
+    # Both-site sparse vars
+    fisher = df["fisher_score"].copy() if "fisher_score" in df.columns else pd.Series(np.nan, index=df.index)
+    fisher = fisher.where(fisher.isin([1, 2, 3, 4]))  # drop 0 as erroneous
+    h["fisher_score"] = fisher
+
     # KSSG-only
     for col in KSSG_ONLY_VARS:
         h[col] = df[col] if col in df.columns else np.nan
@@ -226,6 +236,9 @@ def harmonize_mimic4(df):
     h["mortality"] = df["hospital_mortality"]
     h["icu_los_days"] = df["icu_los_days"]
     h["hospital_los_days"] = df["hospital_los_days"]
+
+    # Fisher grade from notes NLP → harmonized fisher_score
+    h["fisher_score"] = df["fisher_grade"] if "fisher_grade" in df.columns else np.nan
 
     # KSSG-only → NaN
     for col in KSSG_ONLY_VARS:
@@ -298,7 +311,7 @@ def build_pooled_cohort():
 # ---------------------------------------------------------------------------
 def generate_report(pooled, kssg_flow, mimic_flow):
     """Generate harmonization_report.md."""
-    all_vars = SHARED_VARS + OUTCOME_VARS + KSSG_ONLY_VARS + MIMIC_ONLY_VARS
+    all_vars = SHARED_VARS + OUTCOME_VARS + BOTH_SITES_SPARSE_VARS + KSSG_ONLY_VARS + MIMIC_ONLY_VARS
 
     lines = [
         "# Harmonization Report: Pooled KSSG + MIMIC-IV Cohort",
@@ -358,6 +371,20 @@ def generate_report(pooled, kssg_flow, mimic_flow):
         n_avail = int(pooled[var].notna().sum())
         pct_miss = 100 * (1 - n_avail / len(pooled))
         lines.append(f"| `{var}` | {n_avail} | {pct_miss:.1f}% | {outcome_notes.get(var, '')} |")
+
+    lines += [
+        "",
+        "### Both-site sparse variables (sensitivity analyses)",
+        "",
+        "| Variable | N available | KSSG avail | MIMIC avail | % missing |",
+        "|----------|------------|------------|-------------|-----------|",
+    ]
+    for var in BOTH_SITES_SPARSE_VARS:
+        n_avail = int(pooled[var].notna().sum())
+        pct_miss = 100 * (1 - n_avail / len(pooled))
+        kssg_avail = int(pooled.loc[kssg_mask, var].notna().sum())
+        mimic_avail = int(pooled.loc[mimic_mask, var].notna().sum())
+        lines.append(f"| `{var}` | {n_avail} | {kssg_avail} | {mimic_avail} | {pct_miss:.1f}% |")
 
     lines += [
         "",

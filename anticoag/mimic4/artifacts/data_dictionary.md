@@ -44,7 +44,7 @@ Baseline window: first 48 hours after ICU admission (intime).
 | GCS on admission | `gcs_admission` | Yes | 0.5% |
 | Hunt-Hess (derived from GCS) | `hunt_hess_derived` | Yes | 0.5% |
 | WFNS (derived from GCS) | `wfns_derived` | Yes | 0.5% |
-| Fisher grade | `fisher_grade` | No | 100.0% |
+| Fisher grade (from notes NLP) | `fisher_grade` | Yes | 85.9% |
 | IVH | `ivh` | No | 100.0% |
 | ICH | `ich` | No | 100.0% |
 
