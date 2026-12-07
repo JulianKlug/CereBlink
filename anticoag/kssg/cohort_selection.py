@@ -33,15 +33,18 @@ OUTCOMES_PATH = f"{DATA_DIR}/outcomes_aSAH_DATA_2009_2024_18122024.xlsx"
 CORRESPONDENCE_PATH = f"{DATA_DIR}/registry_pdms_correspondence.csv"
 
 PDMS = f"{DATA_DIR}/extracted_data"
-HEPARIN_DOSES_PATH = f"{PDMS}/20240207_SAH_SOS_EinzelGabeHeparinSpritzenpumpe.csv"
+HEPARIN_DOSES_PATH = f"{PDMS}/20260324_SAH_SOS_EinzelGabeHeparinLiqueminSpritzenpumpe.csv"
+HEPARIN_BOLUS_PATH = f"{PDMS}/20260324_SAH_SOS_EinzelGabeHeparinLiquemin.csv"
 CLEXANE_DOSES_PATH = f"{PDMS}/20240207_SAH_SOS_EinzelGabeClexane.csv"
 MEDIKAMENTE_PATH = f"{PDMS}/20250401_Medikamente.csv"
+LABOR_PATH = f"{PDMS}/20260324_SAH_SOS_Labor.csv"
 
 SECRETS_PATH = "/home/klug/icu_projects/CereBlink/.secrets"
 
 # Thresholds
 HEPARIN_THERAPEUTIC_UI_24H = 10_000
 ENOXAPARIN_THERAPEUTIC_MG_DAY = 40
+CREATININE_THRESHOLD_UMOL = 150
 
 
 # ---------------------------------------------------------------------------
@@ -76,19 +79,21 @@ def load_sources():
 
     # --- Medication files (combine dedicated files + general Medikamente) ---
 
-    # Dedicated heparin file (Spritzenpumpe)
+    # Dedicated heparin infusion file (Spritzenpumpe — includes Heparin + Liquemin)
     hep_sp = pd.read_csv(HEPARIN_DOSES_PATH, sep=";", encoding="utf-8-sig")
     hep_sp = hep_sp[["pNr", "Start", "Ende", "Dauer", "Menge"]].copy()
 
-    # General Medikamente file — heparin entries (excludes Heparin Creme)
+    # General Medikamente file — heparin + liquemin entries
     med = pd.read_csv(
         MEDIKAMENTE_PATH, sep=";", encoding="utf-8-sig", header=None,
         names=["pNr", "drugID", "drugName", "Start", "Ende", "Dauer",
                "Menge", "Menge2", "Einheit"],
     )
-    hep_med = med[med["drugName"] == "Heparin"][["pNr", "Start", "Ende", "Dauer", "Menge"]].copy()
+    hep_med = med[med["drugName"].isin(["Heparin", "Liquemin"])][
+        ["pNr", "Start", "Ende", "Dauer", "Menge"]
+    ].copy()
 
-    # Combine and deduplicate heparin sources
+    # Combine and deduplicate heparin infusion sources
     heparin = pd.concat([hep_sp, hep_med], ignore_index=True)
     heparin["pNr"] = pd.to_numeric(heparin["pNr"], errors="coerce")
     heparin.dropna(subset=["pNr"], inplace=True)
@@ -98,6 +103,16 @@ def load_sources():
     heparin["Menge"] = pd.to_numeric(heparin["Menge"], errors="coerce")
     heparin["Dauer"] = pd.to_numeric(heparin["Dauer"], errors="coerce")
     heparin = heparin.drop_duplicates(subset=["pNr", "Start", "Ende", "Menge"])
+
+    # Dedicated heparin bolus file (Heparin + Liquemin single doses)
+    hep_bolus = pd.read_csv(HEPARIN_BOLUS_PATH, sep=";", encoding="utf-8-sig")
+    hep_bolus = hep_bolus[["pNr", "timeGabe", "Dosis"]].copy()
+    hep_bolus["pNr"] = pd.to_numeric(hep_bolus["pNr"], errors="coerce")
+    hep_bolus.dropna(subset=["pNr"], inplace=True)
+    hep_bolus["pNr"] = hep_bolus["pNr"].astype(int)
+    hep_bolus["timeGabe"] = pd.to_datetime(hep_bolus["timeGabe"], errors="coerce")
+    hep_bolus["Dosis"] = pd.to_numeric(hep_bolus["Dosis"], errors="coerce")
+    hep_bolus = hep_bolus.drop_duplicates(subset=["pNr", "timeGabe", "Dosis"])
 
     # Dedicated clexane file
     clex_file = pd.read_csv(CLEXANE_DOSES_PATH, sep=";", encoding="utf-8-sig")
@@ -116,7 +131,16 @@ def load_sources():
     clexane["Dosis"] = pd.to_numeric(clexane["Dosis"], errors="coerce")
     clexane = clexane.drop_duplicates(subset=["pNr", "timeGabe", "Dosis"])
 
-    return {"registry": registry, "heparin": heparin, "clexane": clexane}
+    # Lab data (for creatinine exclusion)
+    labor = pd.read_csv(LABOR_PATH, sep=";", encoding="utf-8-sig")
+
+    return {
+        "registry": registry,
+        "heparin": heparin,
+        "heparin_bolus": hep_bolus,
+        "clexane": clexane,
+        "labor": labor,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +211,7 @@ def _split_infusion_to_daily(start, end, total_ie, duration_min):
     return result
 
 
-def check_heparin_therapeutic(heparin_df):
+def check_heparin_therapeutic(heparin_df, bolus_df=None):
     """Return set of pNr with any calendar day where heparin > 10,000 UI."""
     df = heparin_df.dropna(subset=["Start", "Ende", "Menge", "Dauer"]).copy()
     df = df[(df["Menge"] > 0) & (df["Dauer"] > 0)]
@@ -202,6 +226,15 @@ def check_heparin_therapeutic(heparin_df):
             key = (row["pNr"], date)
             daily_totals[key] = daily_totals.get(key, 0) + ie
 
+    # Add bolus doses per calendar day
+    if bolus_df is not None and len(bolus_df) > 0:
+        bdf = bolus_df.dropna(subset=["timeGabe", "Dosis"]).copy()
+        bdf = bdf[bdf["Dosis"] > 0]
+        bdf["date"] = bdf["timeGabe"].dt.date
+        for _, row in bdf.iterrows():
+            key = (row["pNr"], row["date"])
+            daily_totals[key] = daily_totals.get(key, 0) + row["Dosis"]
+
     therapeutic = set()
     for (pnr, _), total_ie in daily_totals.items():
         if total_ie > HEPARIN_THERAPEUTIC_UI_24H:
@@ -209,7 +242,7 @@ def check_heparin_therapeutic(heparin_df):
     return therapeutic
 
 
-def check_death_before_anticoag(registry, clexane_df, heparin_df):
+def check_death_before_anticoag(registry, clexane_df, heparin_df, bolus_df=None):
     """Return set of pNr who died before receiving any anticoagulant."""
     reg = registry.dropna(subset=["pNr"]).copy()
     reg["pNr"] = reg["pNr"].astype(int)
@@ -233,6 +266,14 @@ def check_death_before_anticoag(registry, clexane_df, heparin_df):
         .groupby("pNr")["Start"]
         .first()
     )
+    first_hep_bolus = pd.Series(dtype="datetime64[ns]")
+    if bolus_df is not None and len(bolus_df) > 0:
+        first_hep_bolus = (
+            bolus_df.dropna(subset=["timeGabe"])
+            .sort_values("timeGabe")
+            .groupby("pNr")["timeGabe"]
+            .first()
+        )
 
     exclude = set()
     for pnr in dead.index:
@@ -251,6 +292,10 @@ def check_death_before_anticoag(registry, clexane_df, heparin_df):
             h_date = first_heparin[pnr]
             if first_ac is None or h_date < first_ac:
                 first_ac = h_date
+        if pnr in first_hep_bolus.index:
+            b_date = first_hep_bolus[pnr]
+            if first_ac is None or b_date < first_ac:
+                first_ac = b_date
 
         if first_ac is None:
             # Patient died and never received anticoag
@@ -259,6 +304,20 @@ def check_death_before_anticoag(registry, clexane_df, heparin_df):
             exclude.add(pnr)
 
     return exclude
+
+
+def check_renal_failure(labor_df, cohort_pnrs):
+    """Return set of pNr with any creatinine value > 150 µmol/L during ICU stay."""
+    df = labor_df.copy()
+    df["pNr"] = pd.to_numeric(df["pNr"], errors="coerce")
+    df = df.dropna(subset=["pNr"])
+    df["pNr"] = df["pNr"].astype(int)
+    df = df[df["pNr"].isin(cohort_pnrs)]
+    df = df[df["Labor"] == "Creatinin"]
+    df["Wert"] = pd.to_numeric(df["Wert"], errors="coerce")
+    df = df.dropna(subset=["Wert"])
+    high_creat = df[df["Wert"] > CREATININE_THRESHOLD_UMOL]
+    return set(high_creat["pNr"].unique())
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +331,9 @@ def apply_exclusions(sources):
     """
     registry = sources["registry"].copy()
     heparin = sources["heparin"]
+    heparin_bolus = sources["heparin_bolus"]
     clexane = sources["clexane"]
+    labor = sources["labor"]
 
     flow = []
     n_total = len(registry)
@@ -314,7 +375,7 @@ def apply_exclusions(sources):
 
     # --- Step 3: No anticoagulant received ---
     enox_pnrs = get_patients_with_drug(clexane)
-    hep_pnrs = get_patients_with_drug(heparin)
+    hep_pnrs = get_patients_with_drug(heparin) | get_patients_with_drug(heparin_bolus)
     anticoag_pnrs = enox_pnrs | hep_pnrs
     no_anticoag = current_pnrs - anticoag_pnrs
     current_pnrs -= no_anticoag
@@ -334,17 +395,32 @@ def apply_exclusions(sources):
         .groupby("pNr")["timeGabe"]
         .first()
     )
-    first_heparin = (
+    first_hep_infusion = (
         heparin.dropna(subset=["Start"])
         .sort_values("Start")
         .groupby("pNr")["Start"]
         .first()
     )
+    first_hep_bolus = pd.Series(dtype="datetime64[ns]")
+    if len(heparin_bolus) > 0:
+        first_hep_bolus = (
+            heparin_bolus.dropna(subset=["timeGabe"])
+            .sort_values("timeGabe")
+            .groupby("pNr")["timeGabe"]
+            .first()
+        )
+    # Earliest heparin time = min(infusion start, bolus time)
+    first_heparin = first_hep_infusion.combine(first_hep_bolus, min, fill_value=pd.NaT)
+    # Also include patients only in bolus
+    for pnr in first_hep_bolus.index:
+        if pnr not in first_heparin.index or pd.isna(first_heparin.get(pnr)):
+            first_heparin[pnr] = first_hep_bolus[pnr]
+
     group_map = {}  # pNr -> group
     both_count = 0
     for pnr in current_pnrs:
         has_enox = pnr in first_clexane.index
-        has_hep = pnr in first_heparin.index
+        has_hep = pnr in first_heparin.index and not pd.isna(first_heparin.get(pnr))
         if has_enox and has_hep:
             both_count += 1
             # Classify by whichever came first
@@ -373,7 +449,8 @@ def apply_exclusions(sources):
         clexane[clexane["pNr"].isin(current_pnrs)]
     )
     therapeutic_hep = check_heparin_therapeutic(
-        heparin[heparin["pNr"].isin(current_pnrs)]
+        heparin[heparin["pNr"].isin(current_pnrs)],
+        bolus_df=heparin_bolus[heparin_bolus["pNr"].isin(current_pnrs)],
     )
     therapeutic = (therapeutic_enox | therapeutic_hep) & current_pnrs
     current_pnrs -= therapeutic
@@ -390,7 +467,8 @@ def apply_exclusions(sources):
 
     # --- Step 6: Death before anticoag start ---
     death_before = check_death_before_anticoag(
-        registry[registry["pNr"].isin(current_pnrs)], clexane, heparin
+        registry[registry["pNr"].isin(current_pnrs)], clexane, heparin,
+        bolus_df=heparin_bolus,
     )
     death_before &= current_pnrs
     current_pnrs -= death_before
@@ -402,14 +480,18 @@ def apply_exclusions(sources):
     })
     print(f"  Step 6: Death before anticoag — excluded {len(death_before)}, remaining {len(current_pnrs)}")
 
-    # --- Step 7: Renal failure (placeholder) ---
+    # --- Step 7: Renal failure (creatinine > 150 µmol/L) ---
+    renal_pnrs = check_renal_failure(labor, current_pnrs)
+    current_pnrs -= renal_pnrs
+    for pnr in renal_pnrs:
+        group_map.pop(pnr, None)
     flow.append({
         "step": 7,
-        "description": "Renal failure (creatinine >150) — data pending",
-        "n_excluded": 0,
+        "description": "Renal failure (creatinine >150 µmol/L)",
+        "n_excluded": len(renal_pnrs),
         "n_remaining": len(current_pnrs),
     })
-    print(f"  Step 7: Renal failure — excluded 0 (data not yet available), remaining {len(current_pnrs)}")
+    print(f"  Step 7: Renal failure — excluded {len(renal_pnrs)}, remaining {len(current_pnrs)}")
 
     # --- Group assignment (from group_map built in step 4) ---
     cohort_rows = []
@@ -456,8 +538,7 @@ def generate_flowchart(flow_steps, output_path="cohort_flowchart.png"):
     final = [s for s in flow_steps if s["step"] == "final"][0]
 
     # Only show exclusion steps that removed patients or are placeholders
-    excl_steps = [s for s in steps[1:]
-                  if s["n_excluded"] > 0 or "pending" in s["description"]]
+    excl_steps = [s for s in steps[1:] if s["n_excluded"] > 0]
 
     n_boxes = 2 + len(excl_steps)  # start + exclusions + final
     fig_h = max(10, 2.5 * n_boxes + 3)
@@ -521,10 +602,7 @@ def generate_flowchart(flow_steps, output_path="cohort_flowchart.png"):
                  MAIN_COLOR, fontsize=10)
 
         mid_y = (prev_y + y) / 2
-        if "pending" in step["description"]:
-            excl_text = "Renal failure\n(data pending)"
-        else:
-            excl_text = f"{step['description']}\n(n = {step['n_excluded']})"
+        excl_text = f"{step['description']}\n(n = {step['n_excluded']})"
 
         draw_box(excl_x, mid_y, excl_w, excl_h, excl_text,
                  EXCL_COLOR, fontsize=8)
@@ -576,8 +654,10 @@ def main():
     print("\nLoading data sources...")
     sources = load_sources()
     print(f"  Registry: {len(sources['registry'])} patients")
-    print(f"  Heparin dose records: {len(sources['heparin'])}")
+    print(f"  Heparin infusion records: {len(sources['heparin'])}")
+    print(f"  Heparin bolus records: {len(sources['heparin_bolus'])}")
     print(f"  Clexane dose records: {len(sources['clexane'])}")
+    print(f"  Lab records: {len(sources['labor'])}")
 
     print("\nApplying exclusion criteria...")
     cohort, flow_steps = apply_exclusions(sources)

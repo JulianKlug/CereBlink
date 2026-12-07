@@ -85,8 +85,9 @@ def apply_mimic4_exclusions(df):
     flow["excluded_no_anticoagulant"] = int(mask_no_ac.sum())
     df = df[~mask_no_ac].copy()
 
-    # 5. Renal failure (creatinine > 1.7 mg/dL ≈ 150 µmol/L)
-    mask_renal = df["admission_creatinine"] > CREATININE_THRESHOLD_MGDL
+    # 5. Renal failure (max creatinine over entire stay > 1.7 mg/dL ≈ 150 µmol/L)
+    creat_col = "max_creatinine" if "max_creatinine" in df.columns else "admission_creatinine"
+    mask_renal = df[creat_col] > CREATININE_THRESHOLD_MGDL
     flow["excluded_renal_failure"] = int(mask_renal.sum())
     df = df[~mask_renal].copy()
 
@@ -144,7 +145,7 @@ KSSG_ONLY_VARS = [
 # MIMIC-only variables (NaN for KSSG)
 MIMIC_ONLY_VARS = [
     "race", "renal_disease", "liver_disease",
-    "admission_creatinine", "admission_potassium", "admission_platelets",
+    "admission_potassium", "admission_platelets",
     "admission_inr", "admission_ptt", "admission_lactate",
     "admission_heart_rate",
 ]
@@ -179,6 +180,8 @@ def harmonize_kssg(df):
     # Glucose: KSSG is mmol/L → convert to mg/dL (MIMIC units)
     h["admission_glucose"] = df["admission_glucose"] * 18.016
     h["admission_sodium"] = df["admission_sodium"]
+    # Creatinine: KSSG is µmol/L → convert to mg/dL
+    h["admission_creatinine"] = df["admission_creatinine"] / 88.4 if "admission_creatinine" in df.columns else np.nan
     h["treatment_clipping"] = df["treatment_clipping"]
     h["treatment_coiling"] = df["treatment_coiling"]
     h["evd"] = df["evd"]
@@ -236,6 +239,7 @@ def harmonize_mimic4(df):
     h["admission_hemoglobin"] = df["admission_hemoglobin"]
     h["admission_glucose"] = df["admission_glucose"]
     h["admission_sodium"] = df["admission_sodium"]
+    h["admission_creatinine"] = df["admission_creatinine"]  # already mg/dL
     h["treatment_clipping"] = df["treatment_clipping"]
     h["treatment_coiling"] = df["treatment_coiling"]
     h["evd"] = df["evd_placement"]  # rename
@@ -258,7 +262,6 @@ def harmonize_mimic4(df):
     h["race"] = df["race"] if "race" in df.columns else np.nan
     h["renal_disease"] = df["renal_disease"] if "renal_disease" in df.columns else np.nan
     h["liver_disease"] = df["liver_disease"] if "liver_disease" in df.columns else np.nan
-    h["admission_creatinine"] = df["admission_creatinine"]
     h["admission_potassium"] = df["admission_potassium"]
     h["admission_platelets"] = df["admission_platelets"]
     h["admission_inr"] = df["admission_inr"]

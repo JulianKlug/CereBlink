@@ -306,6 +306,26 @@ def extract_baseline_values(events_df, intime_map, time_col, value_col,
     return result
 
 
+def extract_max_over_stay(labevents, hadm_ids, itemids):
+    """Extract max value over entire stay (no baseline window restriction).
+
+    Used for creatinine exclusion — any creatinine > threshold during stay.
+    """
+    if labevents.empty:
+        return pd.Series(dtype=float)
+
+    df = labevents[labevents["itemid"].isin(set(itemids))].copy()
+    if df.empty:
+        return pd.Series(dtype=float)
+
+    df["valuenum"] = pd.to_numeric(df["valuenum"], errors="coerce")
+    df = df.dropna(subset=["hadm_id", "valuenum"])
+    df["hadm_id"] = df["hadm_id"].astype(int)
+    df = df[df["hadm_id"].isin(set(hadm_ids))]
+
+    return df.groupby("hadm_id")["valuenum"].max()
+
+
 def extract_vitals(chartevents, intime_map):
     """Extract admission vitals from chartevents."""
     result = pd.DataFrame(index=pd.Index(sorted(intime_map.keys()),
@@ -757,7 +777,7 @@ def extract_fisher_from_notes(cohort_subject_ids, cohort_hadm_map):
 # Build patient table
 # ---------------------------------------------------------------------------
 def build_patient_table(cohort, vitals, labs, gcs, comorbidities,
-                        treatment, procedures, outcomes):
+                        treatment, procedures, outcomes, max_creatinine=None):
     """Combine all extractions into one-row-per-patient table."""
     pt = cohort[["subject_id", "hadm_id", "stay_id", "age", "gender",
                  "race"]].copy()
@@ -803,6 +823,10 @@ def build_patient_table(cohort, vitals, labs, gcs, comorbidities,
     # Outcomes (indexed by hadm_id)
     for col in outcomes.columns:
         pt[col] = outcomes[col]
+
+    # Max creatinine over entire stay (for renal failure exclusion)
+    if max_creatinine is not None:
+        pt["max_creatinine"] = max_creatinine
 
     # Unavailable variables -- NaN columns
     for col in ["fisher_grade", "wfns_raw", "ivh", "ich",
@@ -1119,6 +1143,10 @@ def main():
     labs = extract_labs(labevents, hadm_intime)
     print(f"  Labs extracted: {labs.notna().sum().to_dict()}")
 
+    print("\nExtracting max creatinine over entire stay...")
+    max_creatinine = extract_max_over_stay(labevents, hadm_ids, LAB_ITEMIDS["creatinine"])
+    print(f"  Max creatinine extracted: {max_creatinine.notna().sum()} patients")
+
     print("\nExtracting GCS...")
     gcs = extract_gcs(chartevents, stay_intime)
     print(f"  GCS extracted: {gcs.notna().sum().to_dict()}")
@@ -1163,7 +1191,7 @@ def main():
     print("\nBuilding patient table...")
     pt = build_patient_table(
         cohort, vitals, labs, gcs, comorbidities,
-        treatment, procedures, outcomes
+        treatment, procedures, outcomes, max_creatinine=max_creatinine
     )
     print(f"  Patient table: {len(pt)} rows x {len(pt.columns)} columns")
 

@@ -28,7 +28,7 @@ CORRESPONDENCE_PATH = f"{DATA_DIR}/registry_pdms_correspondence.csv"
 
 PDMS = f"{DATA_DIR}/extracted_data"
 BGA_PATH = f"{PDMS}/20240116_SAH_SOS_BGA.csv"
-LABOR_PATH = f"{PDMS}/20240116_SAH_SOS_Labor.csv"
+LABOR_PATH = f"{PDMS}/20260324_SAH_SOS_Labor.csv"
 BP_PATH = f"{PDMS}/20240116_SAH_SOS_Blutdruecke.csv"
 TEMP_PATH = f"{PDMS}/20240116_SAH_SOS_Temperatur.csv"
 GCS_PATH = f"{PDMS}/20240117_SAH_SOS_GCS.csv"
@@ -269,6 +269,10 @@ def build_patient_table(sources):
         sources["labor"], admission_map, "DatumLabor", "Wert",
         agg="first", filters={"Labor": "CRP"}
     )
+    pt["admission_creatinine"] = extract_baseline_timeseries(
+        sources["labor"], admission_map, "DatumLabor", "Wert",
+        agg="first", filters={"Labor": "Creatinin"}
+    )
     pt["admission_glucose"] = extract_baseline_timeseries(
         sources["bga"], admission_map, "timeBGA", "glc", agg="first"
     )
@@ -339,6 +343,7 @@ VARIABLE_META = [
     ("admission_glucose", "Admission glucose", "Physiology", True),
     ("admission_sodium", "Admission sodium", "Physiology", True),
     ("admission_hb", "Admission hemoglobin", "Physiology", True),
+    ("admission_creatinine", "Admission creatinine", "Physiology", True),
     ("admission_pao2", "Admission PaO2", "Physiology", True),
     ("heart_rate", "Heart rate", "Physiology", False),
     ("respiratory_rate", "Respiratory rate", "Physiology", False),

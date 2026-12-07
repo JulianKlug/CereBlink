@@ -332,6 +332,49 @@ def generate_table1(df, weight_col=None):
     smd_dict = compute_smd(df, weight_col=weight_col)
     rows = []
 
+    # Header rows: total N + per-site N (raw counts)
+    n_enox = int(treated.sum())
+    n_hep = int((~treated).sum())
+    n_enox_kssg = int(((df["site"] == "kssg") & treated).sum())
+    n_hep_kssg = int(((df["site"] == "kssg") & ~treated).sum())
+    n_enox_mimic = int(((df["site"] == "mimic4") & treated).sum())
+    n_hep_mimic = int(((df["site"] == "mimic4") & ~treated).sum())
+
+    if weight_col:
+        ess_enox = w[treated].sum() ** 2 / (w[treated] ** 2).sum()
+        ess_hep = w[~treated].sum() ** 2 / (w[~treated] ** 2).sum()
+        rows.append({
+            "Variable": "N (raw)",
+            "Enoxaparin": f"{n_enox}",
+            "Heparin": f"{n_hep}",
+            "SMD": "—",
+        })
+        rows.append({
+            "Variable": "Effective sample size",
+            "Enoxaparin": f"{ess_enox:.1f}",
+            "Heparin": f"{ess_hep:.1f}",
+            "SMD": "—",
+        })
+    else:
+        rows.append({
+            "Variable": "N",
+            "Enoxaparin": f"{n_enox}",
+            "Heparin": f"{n_hep}",
+            "SMD": "—",
+        })
+    rows.append({
+        "Variable": "  KSSG (raw)",
+        "Enoxaparin": f"{n_enox_kssg}",
+        "Heparin": f"{n_hep_kssg}",
+        "SMD": "—",
+    })
+    rows.append({
+        "Variable": "  MIMIC-IV (raw)",
+        "Enoxaparin": f"{n_enox_mimic}",
+        "Heparin": f"{n_hep_mimic}",
+        "SMD": "—",
+    })
+
     for var in ALL_COVARIATES + ["site_mimic4"]:
         x = df[var].astype(float)
         w1, w0 = w[treated], w[~treated]
